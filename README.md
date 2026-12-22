@@ -14,6 +14,8 @@ It is designed to be minimal:
 - Hold Caps Lock to press Hyper (`⌃⌥⇧⌘`).
 - Release Caps Lock to release Hyper.
 - Suppress the original Caps Lock event so it should not toggle caps state.
+- Intercept key presses only while Caps Lock is held. At other times only modifier changes pass through hypermakey, so ordinary typing never waits for it.
+- If the key tap times out, release Hyper and leave that tap off until the next Caps Lock press.
 - Release synthesized modifiers during shutdown and event tap recovery to avoid stuck keys.
 - Stop instead of re-enabling the event tap if Accessibility permission was revoked while running, so keyboard input is not stalled again and again.
 - Read only the Caps Lock element from keyboard HID devices; other key values are never delivered to hypermakey through the HID path.
@@ -48,7 +50,7 @@ After changing permissions, restart `hypermakey`.
 
 After an upgrade, macOS may deny the permission to the new binary. hypermakey then logs the missing permission, and macOS lists hypermakey in the Accessibility pane switched off: switch it back on.
 
-Do not remove hypermakey from the list or switch it off while it is running. Stop the service first (`brew services stop stellarjmr/tool/hypermakey`): an event tap whose permission is revoked stalls keyboard input until macOS times it out.
+Do not remove hypermakey from the list or switch it off while it is running. Stop the service first (`brew services stop stellarjmr/tool/hypermakey`): an event tap whose permission is revoked stalls the input it listens for until macOS times it out.
 
 ## Homebrew service
 
@@ -67,7 +69,7 @@ If you grant permissions after the service has already started, restart it:
 brew services restart stellarjmr/tool/hypermakey
 ```
 
-The service runs with launchd `ProcessType` `Interactive`. Every keystroke waits for hypermakey's event tap, so launchd must not throttle it like a background job. Check the scheduling priority after a restart (31 or higher; 20 means the job is still throttled):
+The service runs with launchd `ProcessType` `Interactive`. Modifier changes, and every keystroke while Caps Lock is held, wait for hypermakey's event taps, so launchd must not throttle it like a background job. Check the scheduling priority after a restart (31 or higher; 20 means the job is still throttled):
 
 ```sh
 ps -o pri= -p "$(pgrep -x hypermakey)"

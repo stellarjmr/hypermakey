@@ -178,8 +178,24 @@ pub fn run() -> Result<(), MacosError> {
     // `context` outlives the event tap and the HID manager created below.
     let context_ptr = ptr::from_ref(&*context).cast_mut().cast::<c_void>();
 
-    let event_tap = EventTap::create(run_loop, context_ptr)?;
-    context.set_event_tap(event_tap.port());
+    let modifier_tap = EventTap::create(
+        run_loop,
+        event_mask(EVENT_FLAGS_CHANGED),
+        modifier_tap_callback,
+        context_ptr,
+    )?;
+    context.modifier_tap.set(modifier_tap.port());
+
+    // Every event a tap listens for waits for this process, so the key tap is only enabled while
+    // Hyper is held. Ordinary typing never passes through hypermakey.
+    let key_tap = EventTap::create(
+        run_loop,
+        event_mask(EVENT_KEY_DOWN) | event_mask(EVENT_KEY_UP),
+        key_tap_callback,
+        context_ptr,
+    )?;
+    context.key_tap.set(key_tap.port());
+    context.key_tap.enable(false);
 
     let hid_manager = HidManager::create(run_loop, context_ptr)?;
     install_signal_handlers(run_loop)?;
@@ -195,10 +211,12 @@ pub fn run() -> Result<(), MacosError> {
     }
 
     // Stop intercepting input before releasing Hyper: the release events are posted at the HID
-    // level and would otherwise be routed through this tap, which nothing services any more.
+    // level and would otherwise be routed through these taps, which nothing services any more.
     drop(hid_manager);
-    context.clear_event_tap();
-    drop(event_tap);
+    context.key_tap.clear();
+    context.modifier_tap.clear();
+    drop(key_tap);
+    drop(modifier_tap);
     context.release_hyper_if_active();
     log_message(format_args!("hypermakey stopped."));
 
@@ -210,9 +228,9 @@ pub fn run() -> Result<(), MacosError> {
     Ok(())
 }
 
-/// Every keystroke in the system waits for this thread's event tap callback, so it should not
-/// be scheduled like background work. launchd still caps the effective priority unless the job's
-/// ProcessType is Interactive.
+/// Modifier changes, and every keystroke while Hyper is held, wait for this thread's event tap
+/// callbacks, so it should not be scheduled like background work. launchd still caps the effective
+/// priority unless the job's ProcessType is Interactive.
 fn raise_thread_qos() {
     // SAFETY: only changes the scheduling class of the calling thread.
     let result = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
@@ -253,10 +271,47 @@ fn install_signal_handlers(run_loop: CFRunLoopRef) -> Result<(), MacosError> {
         .map_err(MacosError::SignalThread)
 }
 
+/// The port of an event tap owned by `run`, or null while there is none.
+struct TapPort(AtomicPtr<c_void>);
+
+impl TapPort {
+    fn new() -> Self {
+        Self(AtomicPtr::new(ptr::null_mut()))
+    }
+
+    fn set(&self, port: CFMachPortRef) {
+        self.0.store(port, Ordering::Release);
+    }
+
+    fn clear(&self) {
+        self.set(ptr::null_mut());
+    }
+
+    /// Enables or disables the tap. Does nothing if there is no tap.
+    fn enable(&self, enable: bool) {
+        let port = self.0.load(Ordering::Acquire);
+        if !port.is_null() {
+            // SAFETY: the pointer is a live tap's port, which `run` clears before dropping the tap.
+            unsafe {
+                cg_event_tap_enable(port, enable);
+            }
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        let port = self.0.load(Ordering::Acquire);
+        // SAFETY: as in `enable`.
+        !port.is_null() && unsafe { cg_event_tap_is_enabled(port) }
+    }
+}
+
 struct AppContext {
     state: Mutex<HyperState>,
     hyper_active: AtomicBool,
-    event_tap: AtomicPtr<c_void>,
+    /// Always enabled: hides Caps Lock and adds Hyper to other modifier changes.
+    modifier_tap: TapPort,
+    /// Enabled only while Hyper is held: adds Hyper to key presses.
+    key_tap: TapPort,
     permission_revoked: AtomicBool,
 }
 
@@ -265,21 +320,14 @@ impl AppContext {
         Self {
             state: Mutex::new(HyperState::new()),
             hyper_active: AtomicBool::new(false),
-            event_tap: AtomicPtr::new(ptr::null_mut()),
+            modifier_tap: TapPort::new(),
+            key_tap: TapPort::new(),
             permission_revoked: AtomicBool::new(false),
         }
     }
 
     fn is_permission_revoked(&self) -> bool {
         self.permission_revoked.load(Ordering::Acquire)
-    }
-
-    fn set_event_tap(&self, event_tap: CFMachPortRef) {
-        self.event_tap.store(event_tap, Ordering::Release);
-    }
-
-    fn clear_event_tap(&self) {
-        self.event_tap.store(ptr::null_mut(), Ordering::Release);
     }
 
     fn handle_caps_value(&self, pressed: bool) {
@@ -294,38 +342,52 @@ impl AppContext {
         self.hyper_active.load(Ordering::Acquire)
     }
 
-    fn recover_disabled_tap(&self, reason: &str) {
+    fn recover_modifier_tap(&self, reason: &str) {
         self.release_hyper_if_active();
-
-        // After Accessibility is revoked, a re-enabled tap makes every keystroke in the system
-        // wait for it to time out again. Stop instead of re-enabling it.
-        if !is_accessibility_trusted() {
-            self.permission_revoked.store(true, Ordering::Release);
-            log_message(format_args!(
-                "hypermakey: event tap was disabled ({reason}) and Accessibility permission was revoked; stopping."
-            ));
-            // SAFETY: tap callbacks run on the thread that owns this run loop.
-            unsafe {
-                cf_run_loop_stop(cf_run_loop_get_current());
-            }
+        if self.stop_if_permission_revoked(reason) {
             return;
         }
 
-        let event_tap = self.event_tap.load(Ordering::Acquire);
-        if event_tap.is_null() {
-            log_message(format_args!(
-                "hypermakey: event tap was disabled ({reason}) and cannot be re-enabled."
-            ));
+        self.modifier_tap.enable(true);
+        log_message(format_args!(
+            "hypermakey: modifier tap was disabled ({reason}); released modifiers and re-enabled it."
+        ));
+    }
+
+    /// Releases Hyper and leaves the key tap disabled until the next Caps Lock press, so that a
+    /// slow system does not make keystrokes wait for this tap again and again.
+    fn recover_key_tap(&self, reason: &str) {
+        // macOS also reports the tap as disabled when hypermakey disables it itself, and that
+        // report can arrive after Hyper was pressed again. Neither case is a failure.
+        if !self.is_hyper_active() || self.key_tap.is_enabled() {
             return;
         }
 
-        // SAFETY: the pointer is the tap's port, which `run` clears before dropping the tap.
-        unsafe {
-            cg_event_tap_enable(event_tap, true);
+        self.release_hyper_if_active();
+        if self.stop_if_permission_revoked(reason) {
+            return;
         }
         log_message(format_args!(
-            "hypermakey: event tap was disabled ({reason}); released modifiers and re-enabled it."
+            "hypermakey: key tap was disabled ({reason}); released modifiers until the next Caps Lock press."
         ));
+    }
+
+    /// After Accessibility is revoked, an enabled tap makes every event it listens for wait until
+    /// it times out. Stops the run loop in that case instead of letting a tap be enabled again.
+    fn stop_if_permission_revoked(&self, reason: &str) -> bool {
+        if is_accessibility_trusted() {
+            return false;
+        }
+
+        self.permission_revoked.store(true, Ordering::Release);
+        log_message(format_args!(
+            "hypermakey: event tap was disabled ({reason}) and Accessibility permission was revoked; stopping."
+        ));
+        // SAFETY: tap callbacks run on the thread that owns this run loop.
+        unsafe {
+            cf_run_loop_stop(cf_run_loop_get_current());
+        }
+        true
     }
 
     fn perform_action(&self, action: impl FnOnce(&mut HyperState) -> HyperAction) {
@@ -338,10 +400,12 @@ impl AppContext {
             HyperAction::None => {}
             HyperAction::Press => {
                 self.hyper_active.store(true, Ordering::Release);
+                self.key_tap.enable(true);
                 post_hyper_down();
             }
             HyperAction::Release => {
                 self.hyper_active.store(false, Ordering::Release);
+                self.key_tap.enable(false);
                 post_hyper_up();
             }
         }
@@ -366,10 +430,12 @@ struct EventTap {
 }
 
 impl EventTap {
-    fn create(run_loop: CFRunLoopRef, context: *mut c_void) -> Result<Self, MacosError> {
-        let event_mask =
-            event_mask(EVENT_KEY_DOWN) | event_mask(EVENT_KEY_UP) | event_mask(EVENT_FLAGS_CHANGED);
-
+    fn create(
+        run_loop: CFRunLoopRef,
+        event_mask: CGEventMask,
+        callback: CGEventTapCallBack,
+        context: *mut c_void,
+    ) -> Result<Self, MacosError> {
         // SAFETY: the callback has the CGEventTapCallBack signature, and `context` points to an
         // AppContext that outlives the tap (see `run`).
         let port = unsafe {
@@ -378,7 +444,7 @@ impl EventTap {
                 EVENT_TAP_HEAD_INSERT,
                 EVENT_TAP_OPTION_DEFAULT,
                 event_mask,
-                Some(event_tap_callback),
+                Some(callback),
                 context,
             )
         };
@@ -516,67 +582,79 @@ fn event_mask(event_type: CGEventType) -> CGEventMask {
     1_u64 << event_type
 }
 
-extern "C" fn event_tap_callback(
+extern "C" fn modifier_tap_callback(
     _proxy: CGEventTapProxy,
     event_type: CGEventType,
     event: CGEventRef,
     context: *mut c_void,
 ) -> CGEventRef {
+    handle_tap_event(event_type, event, context, AppContext::recover_modifier_tap)
+}
+
+extern "C" fn key_tap_callback(
+    _proxy: CGEventTapProxy,
+    event_type: CGEventType,
+    event: CGEventRef,
+    context: *mut c_void,
+) -> CGEventRef {
+    handle_tap_event(event_type, event, context, AppContext::recover_key_tap)
+}
+
+fn handle_tap_event(
+    event_type: CGEventType,
+    event: CGEventRef,
+    context: *mut c_void,
+    recover: fn(&AppContext, &str),
+) -> CGEventRef {
     match panic::catch_unwind(AssertUnwindSafe(|| {
-        event_tap_callback_inner(event_type, event, context)
+        handle_tap_event_inner(event_type, event, context, recover)
     })) {
         Ok(event) => event,
         Err(_) => {
             log_message(format_args!(
-                "hypermakey: recovered from an internal panic in the event tap callback."
+                "hypermakey: recovered from an internal panic in an event tap callback."
             ));
             event
         }
     }
 }
 
-fn event_tap_callback_inner(
+fn handle_tap_event_inner(
     event_type: CGEventType,
     event: CGEventRef,
     context: *mut c_void,
+    recover: fn(&AppContext, &str),
 ) -> CGEventRef {
     if context.is_null() {
         return event;
     }
 
-    // SAFETY: `context` is the AppContext registered in `run`, which outlives the event tap,
+    // SAFETY: `context` is the AppContext registered in `run`, which outlives both event taps,
     // and AppContext is only ever accessed through shared references.
     let app = unsafe { &*(context as *const AppContext) };
 
     match event_type {
         EVENT_TAP_DISABLED_BY_TIMEOUT => {
-            app.recover_disabled_tap("timeout");
+            recover(app, "timeout");
             return ptr::null_mut();
         }
         EVENT_TAP_DISABLED_BY_USER_INPUT => {
-            app.recover_disabled_tap("user input");
+            recover(app, "user input");
             return ptr::null_mut();
         }
-        _ => {}
+        EVENT_KEY_DOWN | EVENT_KEY_UP | EVENT_FLAGS_CHANGED => {}
+        _ => return event,
     }
 
     if event.is_null() || is_synthetic_event(event) {
         return event;
     }
 
-    if matches!(
-        event_type,
-        EVENT_KEY_DOWN | EVENT_KEY_UP | EVENT_FLAGS_CHANGED
-    ) && event_keycode(event) == i64::from(KEY_CAPS_LOCK)
-    {
+    if event_keycode(event) == i64::from(KEY_CAPS_LOCK) {
         return ptr::null_mut();
     }
 
-    if matches!(
-        event_type,
-        EVENT_KEY_DOWN | EVENT_KEY_UP | EVENT_FLAGS_CHANGED
-    ) && app.is_hyper_active()
-    {
+    if app.is_hyper_active() {
         add_hyper_flags(event);
     }
 
@@ -942,6 +1020,9 @@ extern "C" {
 
     #[link_name = "CGEventTapEnable"]
     fn cg_event_tap_enable(tap: CFMachPortRef, enable: Boolean);
+
+    #[link_name = "CGEventTapIsEnabled"]
+    fn cg_event_tap_is_enabled(tap: CFMachPortRef) -> Boolean;
 
     #[link_name = "CGEventGetIntegerValueField"]
     fn cg_event_get_integer_value_field(event: CGEventRef, field: CGEventField) -> i64;
